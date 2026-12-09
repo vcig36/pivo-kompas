@@ -51,11 +51,11 @@ li .d{white-space:nowrap;font-weight:600}
 <script>
 const $ = id => document.getElementById(id);
 const ENDPOINTS = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter"];
-const RADIUS = 2500;
+const RADII = [1500, 4000, 10000, 25000];   // širi se dok ne nađe otvoreno mesto
 const TYPES = {bar:"Bar", pub:"Pab", cafe:"Kafić", biergarten:"Pivska bašta", restaurant:"Restoran", nightclub:"Noćni klub"};
 const DAYS = ["Mo","Tu","We","Th","Fr","Sa","Su"];
 
-let pos = null, heading = null, places = [], lastFetch = null, selectedId = null, shown = 0, loading = false;
+let pos = null, heading = null, places = [], lastFetch = null, selectedId = null, shown = 0, loading = false, fetched = false, curIdx = 0;
 
 /* ---------- Radno vreme (OSM opening_hours, osnovna podrška) ---------- */
 const RULE = /^((?:(?:Mo|Tu|We|Th|Fr|Sa|Su)(?:\s*-\s*(?:Mo|Tu|We|Th|Fr|Sa|Su))?\s*,?\s*)+)?\s*(off|closed|\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2}(?:\s*,\s*\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2})*)$/i;
@@ -117,30 +117,46 @@ function bearing(a, b) {
 const fmt = m => m < 1000 ? Math.round(m / 10) * 10 + " m" : (m / 1000).toFixed(1).replace(".", ",") + " km";
 
 /* ---------- Podaci (OpenStreetMap / Overpass) ---------- */
-async function loadPlaces() {
-  if (loading || !pos) return;
-  loading = true;
-  $("msg").textContent = "Tražim mesta u blizini…";
-  const q = `[out:json][timeout:25];nwr["amenity"~"^(bar|pub|cafe|biergarten|restaurant|nightclub)$"](around:${RADIUS},${pos.lat},${pos.lon});out center tags;`;
+async function fetchRadius(radius) {
+  const named = radius >= 10000 ? '["name"]' : "";
+  const q = `[out:json][timeout:30];nwr["amenity"~"^(bar|pub|cafe|biergarten|restaurant|nightclub)$"]${named}(around:${radius},${pos.lat},${pos.lon});out center tags;`;
   for (const url of ENDPOINTS) {
+    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 30000);
     try {
-      const r = await fetch(url, {method: "POST", headers: {"Content-Type": "application/x-www-form-urlencoded"}, body: "data=" + encodeURIComponent(q)});
+      const r = await fetch(url, {method: "POST", headers: {"Content-Type": "application/x-www-form-urlencoded"}, body: "data=" + encodeURIComponent(q), signal: ctl.signal});
       if (!r.ok) continue;
       const j = await r.json();
-      places = j.elements.map(e => {
+      if (!j.elements) continue;
+      return j.elements.map(e => {
         const lat = e.lat ?? e.center?.lat, lon = e.lon ?? e.center?.lon, t = e.tags || {};
         if (lat == null) return null;
         return {id: e.type + e.id, name: t.name || TYPES[t.amenity] || "Bez imena", type: TYPES[t.amenity] || "", lat, lon, hours: t.opening_hours || ""};
       }).filter(Boolean);
-      lastFetch = {lat: pos.lat, lon: pos.lon, t: Date.now()};
+    } catch (e) { /* tajmaut ili greška: probaj sledeći server */ }
+    finally { clearTimeout(timer); }
+  }
+  return null;
+}
+
+async function loadPlaces(startIdx = 0) {
+  if (loading || !pos) return;
+  loading = true;
+  for (let i = startIdx; i < RADII.length; i++) {
+    $("msg").textContent = "Tražim mesta u krugu od " + fmt(RADII[i]) + "…";
+    const res = await fetchRadius(RADII[i]);
+    if (!res) {
       loading = false;
-      $("msg").textContent = "";
-      render();
+      $("msg").textContent = "Server sa mapama ne odgovara. Pokušavam ponovo…";
+      setTimeout(() => loadPlaces(i), 5000);
       return;
-    } catch (e) { /* probaj sledeći server */ }
+    }
+    places = res; curIdx = i; fetched = true;
+    lastFetch = {lat: pos.lat, lon: pos.lon, t: Date.now()};
+    if (eligible().length) break;
   }
   loading = false;
-  $("msg").textContent = "Ne mogu da preuzmem podatke o mestima. Proveri internet vezu.";
+  $("msg").textContent = "";
+  render();
 }
 
 /* ---------- Prikaz ---------- */
@@ -155,12 +171,16 @@ function eligible() {
 function render() {
   $("clock").textContent = "Sada je " + new Date().toLocaleTimeString("sr-Latn-RS", {hour: "2-digit", minute: "2-digit"});
   if (!pos) return;
+  if (!fetched) {
+    $("name").textContent = "Tražim najbliže mesto…";
+    return;
+  }
   const list = eligible();
   const target = list.find(p => p.id === selectedId) || list[0];
   if (!target) {
     $("name").textContent = "Ništa otvoreno u blizini";
     $("dist").textContent = "";
-    $("status").textContent = places.length ? "Sva mesta u krugu od " + fmt(RADIUS) + " su trenutno zatvorena." : "Nema mesta u krugu od " + fmt(RADIUS) + ".";
+    $("status").textContent = places.length ? "Sva mesta u krugu od " + fmt(RADII[curIdx]) + " su trenutno zatvorena." : "Nema mesta u krugu od " + fmt(RADII[curIdx]) + ".";
     $("map").hidden = true; $("list").innerHTML = "";
     return;
   }
@@ -207,6 +227,10 @@ function onOrientation(e) {
 }
 
 async function start() {
+  if (!window.isSecureContext) {
+    $("msg").textContent = "Stranica nije otvorena preko HTTPS-a (adresa mora da počinje sa https://). Zato pregledač ne traži dozvolu za lokaciju i kompas. Postavi fajl na GitHub Pages ili Netlify pa ga otvori preko tog linka.";
+    return;
+  }
   $("start").hidden = true;
   if (!navigator.geolocation) { $("msg").textContent = "Ovaj uređaj ne podržava GPS."; return; }
   if (typeof DeviceOrientationEvent !== "undefined" && typeof DeviceOrientationEvent.requestPermission === "function") {
@@ -227,7 +251,7 @@ async function start() {
 }
 
 $("start").onclick = start;
-$("strict").onchange = render;
+$("strict").onchange = () => { render(); if (fetched && !eligible().length && curIdx < RADII.length - 1) loadPlaces(curIdx + 1); };
 setInterval(render, 60000);   // osvežava satnicu i status otvoreno/zatvoreno
 render();
 </script>
