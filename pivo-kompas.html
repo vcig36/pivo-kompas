@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="sr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Pivo kompas</title>
+<style>
+:root{--bg:#e8ecef;--ink:#17252d;--mute:#5d6b73;--acc:#b9770e;--line:#c3ccd2;--card:#f5f7f8;color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--bg:#14191c;--ink:#e6ecef;--mute:#93a1a9;--acc:#e0a030;--line:#2b353b;--card:#1b2226}}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:440px;margin:0 auto;padding:max(20px,env(safe-area-inset-top)) 20px max(24px,env(safe-area-inset-bottom));text-align:center}
+.dial{width:min(72vw,280px);aspect-ratio:1;margin:12px auto 20px;border:2px solid var(--line);border-radius:50%;display:grid;place-items:center;background:var(--card)}
+.dial svg{width:82%;height:82%;transition:transform .25s linear}
+@media (prefers-reduced-motion:reduce){.dial svg{transition:none}}
+h1{font-size:1.6rem;line-height:1.2;margin:0 0 4px}
+.dist{font-size:2.4rem;font-weight:700;color:var(--acc);margin:0}
+.status{margin:4px 0 0;color:var(--mute)}
+.status.ok{color:var(--ink)}
+#msg{min-height:1.5em;color:var(--mute);font-size:.9rem;margin:12px 0}
+button,.btn{font:inherit;font-weight:600;border:0;border-radius:10px;padding:12px 20px;background:var(--acc);color:#fff;cursor:pointer;text-decoration:none;display:inline-block}
+button:focus-visible,.btn:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+.row{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin:14px 0}
+label{display:flex;gap:8px;align-items:center;justify-content:center;color:var(--mute);font-size:.9rem;margin-top:10px}
+ul{list-style:none;padding:0;margin:20px 0 0;text-align:left;border-top:1px solid var(--line)}
+li button{all:unset;box-sizing:border-box;width:100%;display:flex;justify-content:space-between;gap:12px;padding:12px 4px;border-bottom:1px solid var(--line);cursor:pointer}
+li button:focus-visible{outline:3px solid var(--ink)}
+li small{display:block;color:var(--mute)}
+li .d{white-space:nowrap;font-weight:600}
+.clock{color:var(--mute);font-size:.85rem}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <div class="clock" id="clock"></div>
+  <div class="dial" aria-hidden="true">
+    <svg id="arrow" viewBox="0 0 200 200"><polygon points="100,14 136,122 100,104 64,122" fill="var(--acc)"/><line x1="100" y1="112" x2="100" y2="176" stroke="var(--mute)" stroke-width="6" stroke-linecap="round"/></svg>
+  </div>
+  <h1 id="name">Pivo kompas</h1>
+  <p class="dist" id="dist"></p>
+  <p class="status" id="status">Pronalazi najbliže otvoreno mesto za pivo.</p>
+  <div id="msg" role="status"></div>
+  <div class="row">
+    <button id="start">Kreni</button>
+    <a class="btn" id="map" href="#" target="_blank" rel="noopener" hidden>Otvori u mapi</a>
+  </div>
+  <label><input type="checkbox" id="strict"> Samo mesta sa potvrđenim radnim vremenom</label>
+  <ul id="list"></ul>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const ENDPOINTS = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter"];
+const RADIUS = 2500;
+const TYPES = {bar:"Bar", pub:"Pab", cafe:"Kafić", biergarten:"Pivska bašta", restaurant:"Restoran", nightclub:"Noćni klub"};
+const DAYS = ["Mo","Tu","We","Th","Fr","Sa","Su"];
+
+let pos = null, heading = null, places = [], lastFetch = null, selectedId = null, shown = 0, loading = false;
+
+/* ---------- Radno vreme (OSM opening_hours, osnovna podrška) ---------- */
+const RULE = /^((?:(?:Mo|Tu|We|Th|Fr|Sa|Su)(?:\s*-\s*(?:Mo|Tu|We|Th|Fr|Sa|Su))?\s*,?\s*)+)?\s*(off|closed|\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2}(?:\s*,\s*\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2})*)$/i;
+
+function parseHours(str) {
+  str = str.trim();
+  if (/^24\/7$/.test(str)) return {all: true};
+  const sched = [[], [], [], [], [], [], []];
+  let any = false;
+  for (let rule of str.split(";")) {
+    rule = rule.trim();
+    if (!rule || /^(PH|SH)\b/i.test(rule)) continue;       // praznici: ignorišemo
+    const m = rule.match(RULE);
+    if (!m) return null;                                    // ne razumem format
+    let days = new Set();
+    if (m[1]) {
+      for (const part of m[1].match(/(Mo|Tu|We|Th|Fr|Sa|Su)(?:\s*-\s*(Mo|Tu|We|Th|Fr|Sa|Su))?/g)) {
+        const [a, b] = part.split("-").map(s => DAYS.indexOf(s.trim()));
+        if (b === undefined || isNaN(b)) days.add(a);
+        else for (let i = a; ; i = (i + 1) % 7) { days.add(i); if (i === b) break; }
+      }
+    } else days = new Set([0, 1, 2, 3, 4, 5, 6]);
+    const t = m[2].toLowerCase();
+    const iv = (t === "off" || t === "closed") ? [] :
+      t.split(",").map(x => { const n = x.match(/(\d+):(\d+)\s*-\s*(\d+):(\d+)/); return [n[1] * 60 + +n[2], n[3] * 60 + +n[4]]; });
+    for (const d of days) sched[d] = iv;                    // kasnije pravilo menja ranije
+    any = true;
+  }
+  return any ? {sched} : null;
+}
+
+function isOpen(h, now) {
+  if (h.all) return true;
+  const d = (now.getDay() + 6) % 7, m = now.getHours() * 60 + now.getMinutes();
+  for (const [a, b] of h.sched[d]) if (b > a ? (m >= a && m < b) : m >= a) return true;   // danas
+  for (const [a, b] of h.sched[(d + 6) % 7]) if (b <= a && m < b) return true;           // prelivanje iz juče (posle ponoći)
+  return false;
+}
+
+// true = otvoreno, false = zatvoreno, null = nepoznato
+function status(p, now) {
+  if (!p.hours) return null;
+  if (p.parsed === undefined) p.parsed = parseHours(p.hours);
+  return p.parsed ? isOpen(p.parsed, now) : null;
+}
+
+/* ---------- Geometrija ---------- */
+const rad = x => x * Math.PI / 180;
+function dist(a, b) {
+  const R = 6371000, dLa = rad(b.lat - a.lat), dLo = rad(b.lon - a.lon);
+  const h = Math.sin(dLa / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLo / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+function bearing(a, b) {
+  const y = Math.sin(rad(b.lon - a.lon)) * Math.cos(rad(b.lat));
+  const x = Math.cos(rad(a.lat)) * Math.sin(rad(b.lat)) - Math.sin(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.cos(rad(b.lon - a.lon));
+  return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+}
+const fmt = m => m < 1000 ? Math.round(m / 10) * 10 + " m" : (m / 1000).toFixed(1).replace(".", ",") + " km";
+
+/* ---------- Podaci (OpenStreetMap / Overpass) ---------- */
+async function loadPlaces() {
+  if (loading || !pos) return;
+  loading = true;
+  $("msg").textContent = "Tražim mesta u blizini…";
+  const q = `[out:json][timeout:25];nwr["amenity"~"^(bar|pub|cafe|biergarten|restaurant|nightclub)$"](around:${RADIUS},${pos.lat},${pos.lon});out center tags;`;
+  for (const url of ENDPOINTS) {
+    try {
+      const r = await fetch(url, {method: "POST", headers: {"Content-Type": "application/x-www-form-urlencoded"}, body: "data=" + encodeURIComponent(q)});
+      if (!r.ok) continue;
+      const j = await r.json();
+      places = j.elements.map(e => {
+        const lat = e.lat ?? e.center?.lat, lon = e.lon ?? e.center?.lon, t = e.tags || {};
+        if (lat == null) return null;
+        return {id: e.type + e.id, name: t.name || TYPES[t.amenity] || "Bez imena", type: TYPES[t.amenity] || "", lat, lon, hours: t.opening_hours || ""};
+      }).filter(Boolean);
+      lastFetch = {lat: pos.lat, lon: pos.lon, t: Date.now()};
+      loading = false;
+      $("msg").textContent = "";
+      render();
+      return;
+    } catch (e) { /* probaj sledeći server */ }
+  }
+  loading = false;
+  $("msg").textContent = "Ne mogu da preuzmem podatke o mestima. Proveri internet vezu.";
+}
+
+/* ---------- Prikaz ---------- */
+function eligible() {
+  const now = new Date(), strict = $("strict").checked;
+  return places
+    .map(p => ({...p, d: dist(pos, p), s: status(p, now)}))
+    .filter(p => strict ? p.s === true : p.s !== false)
+    .sort((a, b) => a.d - b.d);
+}
+
+function render() {
+  $("clock").textContent = "Sada je " + new Date().toLocaleTimeString("sr-Latn-RS", {hour: "2-digit", minute: "2-digit"});
+  if (!pos) return;
+  const list = eligible();
+  const target = list.find(p => p.id === selectedId) || list[0];
+  if (!target) {
+    $("name").textContent = "Ništa otvoreno u blizini";
+    $("dist").textContent = "";
+    $("status").textContent = places.length ? "Sva mesta u krugu od " + fmt(RADIUS) + " su trenutno zatvorena." : "Nema mesta u krugu od " + fmt(RADIUS) + ".";
+    $("map").hidden = true; $("list").innerHTML = "";
+    return;
+  }
+  selectedId = target.id;
+  $("name").textContent = target.name;
+  $("dist").textContent = fmt(target.d);
+  const st = $("status");
+  st.className = "status" + (target.s === true ? " ok" : "");
+  st.textContent = [target.type, target.s === true ? "Otvoreno" : target.hours ? "Radno vreme nije jasno (" + target.hours + ")" : "Radno vreme nepoznato"].filter(Boolean).join(" · ");
+  $("map").hidden = false;
+  $("map").href = `https://www.google.com/maps/dir/?api=1&destination=${target.lat},${target.lon}&travelmode=walking`;
+
+  const ul = $("list"); ul.innerHTML = "";
+  for (const p of list.filter(p => p.id !== target.id).slice(0, 4)) {
+    const li = document.createElement("li"), b = document.createElement("button");
+    const left = document.createElement("span"), small = document.createElement("small"), d = document.createElement("span");
+    left.textContent = p.name;
+    small.textContent = p.s === true ? "Otvoreno" : "Radno vreme nepoznato";
+    left.appendChild(small);
+    d.className = "d"; d.textContent = fmt(p.d);
+    b.append(left, d);
+    b.onclick = () => { selectedId = p.id; render(); };
+    li.appendChild(b); ul.appendChild(li);
+  }
+  drawArrow(target);
+}
+
+function drawArrow(target) {
+  target = target || eligible().find(p => p.id === selectedId);
+  if (!target || !pos) return;
+  const rot = bearing(pos, target) - (heading ?? 0);
+  shown += ((rot - shown) % 360 + 540) % 360 - 180;        // najkraći put rotacije
+  $("arrow").style.transform = `rotate(${shown}deg)`;
+}
+
+/* ---------- Senzori ---------- */
+function onOrientation(e) {
+  let h = null;
+  if (typeof e.webkitCompassHeading === "number") h = e.webkitCompassHeading;   // iOS
+  else if (e.absolute && e.alpha != null) h = (360 - e.alpha) % 360;           // Android
+  if (h == null) return;
+  heading = h;
+  drawArrow();
+}
+
+async function start() {
+  $("start").hidden = true;
+  if (!navigator.geolocation) { $("msg").textContent = "Ovaj uređaj ne podržava GPS."; return; }
+  if (typeof DeviceOrientationEvent !== "undefined" && typeof DeviceOrientationEvent.requestPermission === "function") {
+    try { await DeviceOrientationEvent.requestPermission(); } catch (e) {}
+  }
+  window.addEventListener("deviceorientationabsolute", onOrientation, true);
+  window.addEventListener("deviceorientation", onOrientation, true);
+  setTimeout(() => { if (heading == null) $("msg").textContent = "Senzor kompasa nije dostupan: strelica pokazuje u odnosu na sever (gore je sever)."; }, 3000);
+
+  navigator.geolocation.watchPosition(p => {
+    pos = {lat: p.coords.latitude, lon: p.coords.longitude};
+    if (!lastFetch || dist(lastFetch, pos) > 400 || Date.now() - lastFetch.t > 600000) loadPlaces();
+    render();
+  }, err => {
+    $("msg").textContent = err.code === 1 ? "Dozvoli pristup lokaciji da bi kompas radio." : "Ne mogu da odredim lokaciju.";
+    $("start").hidden = false;
+  }, {enableHighAccuracy: true, maximumAge: 5000});
+}
+
+$("start").onclick = start;
+$("strict").onchange = render;
+setInterval(render, 60000);   // osvežava satnicu i status otvoreno/zatvoreno
+render();
+</script>
+</body>
+</html>
