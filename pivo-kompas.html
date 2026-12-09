@@ -20,6 +20,7 @@ h1{font-size:1.6rem;line-height:1.2;margin:0 0 4px}
 #msg{min-height:1.5em;color:var(--mute);font-size:.9rem;margin:12px 0}
 button,.btn{font:inherit;font-weight:600;border:0;border-radius:10px;padding:12px 20px;background:var(--acc);color:#fff;cursor:pointer;text-decoration:none;display:inline-block}
 button:focus-visible,.btn:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+.ghost{background:transparent;color:var(--ink);border:2px solid var(--line)}
 .row{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin:14px 0}
 label{display:flex;gap:8px;align-items:center;justify-content:center;color:var(--mute);font-size:.9rem;margin-top:10px}
 ul{list-style:none;padding:0;margin:20px 0 0;text-align:left;border-top:1px solid var(--line)}
@@ -43,18 +44,22 @@ li .d{white-space:nowrap;font-weight:600}
   <div id="msg" role="status"></div>
   <div class="row">
     <button id="start">Kreni</button>
+    <button id="ban" class="ghost" hidden>Ne služi pivo</button>
     <a class="btn" id="map" href="#" target="_blank" rel="noopener" hidden>Otvori u mapi</a>
   </div>
   <label><input type="checkbox" id="strict"> Samo mesta sa potvrđenim radnim vremenom</label>
+  <label><input type="checkbox" id="strictBeer"> Samo mesta sa potvrđenim pivom</label>
   <ul id="list"></ul>
 </main>
 <script>
 const $ = id => document.getElementById(id);
-const ENDPOINTS = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter"];
+const ENDPOINTS = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter", "https://overpass.private.coffee/api/interpreter"];
 const RADII = [1500, 4000, 10000, 25000];   // širi se dok ne nađe otvoreno mesto
 const TYPES = {bar:"Bar", pub:"Pab", cafe:"Kafić", biergarten:"Pivska bašta", restaurant:"Restoran", nightclub:"Noćni klub"};
 const DAYS = ["Mo","Tu","We","Th","Fr","Sa","Su"];
 
+let banned = new Set();
+try { banned = new Set(JSON.parse(localStorage.getItem("pk_ban") || "[]")); } catch (e) {}
 let pos = null, heading = null, places = [], lastFetch = null, selectedId = null, shown = 0, loading = false, fetched = false, curIdx = 0;
 
 /* ---------- Radno vreme (OSM opening_hours, osnovna podrška) ---------- */
@@ -117,25 +122,40 @@ function bearing(a, b) {
 const fmt = m => m < 1000 ? Math.round(m / 10) * 10 + " m" : (m / 1000).toFixed(1).replace(".", ",") + " km";
 
 /* ---------- Podaci (OpenStreetMap / Overpass) ---------- */
+const BAD_NAME = /gotova\s+jela|pekar|poslastic|sladoled|bakery|ice\s*cream|fast\s*food|brza\s+hrana|burek/i;
+const BAD_CUISINE = /ice_cream|bakery|pastry|donut|juice|bubble_tea|fast_food/i;
+// "yes" = pivo potvrđeno, "unknown" = nije poznato, "no" = ne služi pivo (izbacuje se)
+function beerLevel(t) {
+  const b = t["drink:beer"];
+  if (b === "no" || t.takeaway === "only") return "no";
+  if (b !== "yes" && (BAD_NAME.test(t.name || "") || BAD_CUISINE.test(t.cuisine || ""))) return "no";
+  if (b === "yes" || t.brewery || t.microbrewery === "yes" || ["bar", "pub", "biergarten"].includes(t.amenity)) return "yes";
+  return "unknown";
+}
+
 async function fetchRadius(radius) {
   const named = radius >= 10000 ? '["name"]' : "";
   const q = `[out:json][timeout:30];nwr["amenity"~"^(bar|pub|cafe|biergarten|restaurant|nightclub)$"]${named}(around:${radius},${pos.lat},${pos.lon});out center tags;`;
-  for (const url of ENDPOINTS) {
-    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 30000);
+  // svi serveri istovremeno, uzima se prvi koji odgovori
+  const tasks = ENDPOINTS.map(async url => {
+    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 20000);
     try {
       const r = await fetch(url, {method: "POST", headers: {"Content-Type": "application/x-www-form-urlencoded"}, body: "data=" + encodeURIComponent(q), signal: ctl.signal});
-      if (!r.ok) continue;
+      if (!r.ok) throw new Error("http");
       const j = await r.json();
-      if (!j.elements) continue;
-      return j.elements.map(e => {
-        const lat = e.lat ?? e.center?.lat, lon = e.lon ?? e.center?.lon, t = e.tags || {};
-        if (lat == null) return null;
-        return {id: e.type + e.id, name: t.name || TYPES[t.amenity] || "Bez imena", type: TYPES[t.amenity] || "", lat, lon, hours: t.opening_hours || ""};
-      }).filter(Boolean);
-    } catch (e) { /* tajmaut ili greška: probaj sledeći server */ }
-    finally { clearTimeout(timer); }
-  }
-  return null;
+      if (!j.elements) throw new Error("bad");
+      return j.elements;
+    } finally { clearTimeout(timer); }
+  });
+  let els;
+  try { els = await Promise.any(tasks); } catch (e) { return null; }
+  return els.map(e => {
+    const lat = e.lat ?? e.center?.lat, lon = e.lon ?? e.center?.lon, t = e.tags || {};
+    if (lat == null) return null;
+    const beer = beerLevel(t);
+    if (beer === "no") return null;
+    return {id: e.type + e.id, name: t.name || TYPES[t.amenity] || "Bez imena", type: TYPES[t.amenity] || "", lat, lon, hours: t.opening_hours || "", beer};
+  }).filter(Boolean);
 }
 
 async function loadPlaces(startIdx = 0) {
@@ -161,27 +181,29 @@ async function loadPlaces(startIdx = 0) {
 
 /* ---------- Prikaz ---------- */
 function eligible() {
-  const now = new Date(), strict = $("strict").checked;
+  const now = new Date(), strict = $("strict").checked, strictBeer = $("strictBeer").checked;
   return places
     .map(p => ({...p, d: dist(pos, p), s: status(p, now)}))
-    .filter(p => strict ? p.s === true : p.s !== false)
+    .filter(p => !banned.has(p.id) && (!strictBeer || p.beer === "yes") && (strict ? p.s === true : p.s !== false))
     .sort((a, b) => a.d - b.d);
 }
 
 function render() {
   $("clock").textContent = "Sada je " + new Date().toLocaleTimeString("sr-Latn-RS", {hour: "2-digit", minute: "2-digit"});
   if (!pos) return;
-  if (!fetched) {
-    $("name").textContent = "Tražim najbliže mesto…";
+  const list = fetched ? eligible() : [];
+  if (!fetched || (!list.length && loading)) {
+    $("name").textContent = "TRAŽIM MESTA U BLIZINI…";
+    $("dist").textContent = ""; $("status").textContent = "";
+    $("map").hidden = true; $("ban").hidden = true; $("list").innerHTML = "";
     return;
   }
-  const list = eligible();
   const target = list.find(p => p.id === selectedId) || list[0];
   if (!target) {
     $("name").textContent = "Ništa otvoreno u blizini";
     $("dist").textContent = "";
     $("status").textContent = places.length ? "Sva mesta u krugu od " + fmt(RADII[curIdx]) + " su trenutno zatvorena." : "Nema mesta u krugu od " + fmt(RADII[curIdx]) + ".";
-    $("map").hidden = true; $("list").innerHTML = "";
+    $("map").hidden = true; $("ban").hidden = true; $("list").innerHTML = "";
     return;
   }
   selectedId = target.id;
@@ -189,8 +211,8 @@ function render() {
   $("dist").textContent = fmt(target.d);
   const st = $("status");
   st.className = "status" + (target.s === true ? " ok" : "");
-  st.textContent = [target.type, target.s === true ? "Otvoreno" : target.hours ? "Radno vreme nije jasno (" + target.hours + ")" : "Radno vreme nepoznato"].filter(Boolean).join(" · ");
-  $("map").hidden = false;
+  st.textContent = [target.type, target.beer === "yes" ? "Pivo potvrđeno" : "Pivo nije potvrđeno", target.s === true ? "Otvoreno" : target.hours ? "Radno vreme nije jasno (" + target.hours + ")" : "Radno vreme nepoznato"].filter(Boolean).join(" · ");
+  $("map").hidden = false; $("ban").hidden = false;
   $("map").href = `https://www.google.com/maps/dir/?api=1&destination=${target.lat},${target.lon}&travelmode=walking`;
 
   const ul = $("list"); ul.innerHTML = "";
@@ -251,7 +273,12 @@ async function start() {
 }
 
 $("start").onclick = start;
-$("strict").onchange = () => { render(); if (fetched && !eligible().length && curIdx < RADII.length - 1) loadPlaces(curIdx + 1); };
+$("ban").onclick = () => {
+  banned.add(selectedId); selectedId = null;
+  try { localStorage.setItem("pk_ban", JSON.stringify([...banned])); } catch (e) {}
+  render();
+};
+$("strictBeer").onchange = $("strict").onchange = () => { render(); if (fetched && !eligible().length && curIdx < RADII.length - 1) loadPlaces(curIdx + 1); };
 setInterval(render, 60000);   // osvežava satnicu i status otvoreno/zatvoreno
 render();
 </script>
